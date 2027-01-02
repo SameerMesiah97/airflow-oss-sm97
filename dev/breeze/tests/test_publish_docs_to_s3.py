@@ -21,11 +21,8 @@ import io
 import runpy
 import subprocess
 from contextlib import closing, nullcontext
-from email.message import Message
 from multiprocessing.pool import Pool
 from unittest.mock import MagicMock, PropertyMock, call, create_autospec, mock_open, patch
-from urllib.error import HTTPError, URLError
-from urllib.response import addinfourl
 
 import pytest
 from botocore.exceptions import ClientError
@@ -419,40 +416,77 @@ def s3_client():
     ],
 )
 def test_stable_version_ordering(publisher, s3_client, package, incoming, published, allowed):
-    body = MagicMock(spec=io.BytesIO, wraps=io.BytesIO(published.encode()))
-    s3_client.get_object.return_value = {"Body": body}
+    with patch.object(
+        publisher,
+        "list_s3_directories",
+        autospec=True,
+        return_value=[f"s3://dummy-docs/docs/{package}/{published}/"],
+    ) as directories:
+        assert publisher._can_update_stable(package, incoming) is allowed
+    directories.assert_called_once_with(f"s3://dummy-docs/docs/{package}/")
 
-    assert publisher._can_update_stable(package, incoming) is allowed
 
-    s3_client.get_object.assert_called_once_with(
-        Bucket="dummy-docs", Key=f"docs/{package}/stable/version.txt"
-    )
-    body.close.assert_called_once()
+@pytest.mark.parametrize("directories", [[], ["stable", "latest", "_sources"]])
+def test_first_publication_ignores_non_version_directories(publisher, directories):
+    with patch.object(
+        publisher,
+        "list_s3_directories",
+        autospec=True,
+        return_value=[f"s3://dummy-docs/docs/apache-airflow/{name}/" for name in directories],
+    ):
+        assert publisher._can_update_stable("apache-airflow", "3.4.0") is True
 
 
-@pytest.mark.parametrize("stable_exists", [False, True], ids=["first-publication", "unmarked-stable"])
-def test_missing_stable_marker(publisher, s3_client, stable_exists):
-    s3_client.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-    with patch.object(publisher, "doc_exists", autospec=True, return_value=stable_exists):
-        if stable_exists:
-            with pytest.raises(RuntimeError, match="Cannot determine the published stable version"):
-                publisher._can_update_stable("apache-airflow", "3.4.0")
-        else:
-            assert publisher._can_update_stable("apache-airflow", "3.4.0") is True
+def test_stable_guard_uses_highest_published_version(publisher):
+    with patch.object(
+        publisher,
+        "list_s3_directories",
+        autospec=True,
+        return_value=[
+            f"s3://dummy-docs/docs/apache-airflow/{name}/" for name in ["3.9.0", "stable", "3.10.0", "3.8.0"]
+        ],
+    ):
+        assert publisher._can_update_stable("apache-airflow", "3.9.1") is False
 
 
 @pytest.mark.parametrize("code", ["AccessDenied", "SlowDown"])
-def test_stable_lookup_errors_propagate(publisher, s3_client, code):
-    s3_client.get_object.side_effect = ClientError({"Error": {"Code": code}}, "GetObject")
-    with pytest.raises(ClientError):
-        publisher._can_update_stable("apache-airflow", "3.4.0")
+def test_stable_lookup_errors_propagate(publisher, code):
+    error = ClientError({"Error": {"Code": code}}, "ListObjectsV2")
+    with patch.object(publisher, "list_s3_directories", autospec=True, side_effect=error):
+        with pytest.raises(ClientError):
+            publisher._can_update_stable("apache-airflow", "3.4.0")
 
 
-def test_invalid_stable_marker_fails_closed(publisher, s3_client):
-    s3_client.get_object.return_value = {"Body": io.BytesIO(b"not-a-version")}
+def test_invalid_incoming_version_fails_before_s3_lookup(publisher):
+    with patch.object(publisher, "list_s3_directories", autospec=True) as directories:
+        with pytest.raises(InvalidVersion):
+            publisher._can_update_stable("apache-airflow", "not-a-version")
+    directories.assert_not_called()
 
-    with pytest.raises(InvalidVersion):
-        publisher._can_update_stable("apache-airflow", "3.4.0")
+
+@pytest.mark.parametrize("skip_stable", [False, True])
+def test_invalid_first_publication_does_not_upload(publisher, tmp_path, skip_stable):
+    package = "apache-airflow"
+    staged = tmp_path / package
+    staged.mkdir()
+    (staged / "stable.txt").write_text("not-a-version\n", encoding="utf-8")
+    publisher.skip_write_to_stable_folder = skip_stable
+    with (
+        patch.object(
+            S3DocsPublish,
+            "get_all_eligible_docs",
+            spec=PropertyMock,
+            new_callable=PropertyMock,
+            return_value=[package],
+        ),
+        patch.object(publisher, "doc_exists", autospec=True) as exists,
+        patch.object(publisher, "run_publish", autospec=True) as run,
+    ):
+        with pytest.raises(InvalidVersion):
+            publisher.publish_stable_version_docs()
+    exists.assert_not_called()
+    run.assert_not_called()
+    assert publisher.source_dest_mapping == []
 
 
 def test_older_version_is_only_published_to_versioned_directory(publisher, tmp_path):
@@ -522,16 +556,11 @@ def test_sync_sets_markdown_metadata_without_changing_other_file_types(
     else:
         assert len(commands) == 1
         verify.assert_not_called()
-    s3_client.put_object.assert_called_once_with(
-        Bucket="dummy-docs",
-        Key="docs/common-ai/stable/version.txt",
-        Body=b"1.3.0\n",
-        ContentType="text/plain; charset=utf-8",
-    )
+    s3_client.put_object.assert_not_called()
 
 
 @pytest.mark.parametrize("failed_command", [1, 2])
-def test_failed_upload_does_not_write_stable_marker(publisher, s3_client, tmp_path, failed_command):
+def test_failed_upload_skips_verification(publisher, s3_client, tmp_path, failed_command):
     (tmp_path / "index.html.md").write_text("# Docs", encoding="utf-8")
     success = subprocess.CompletedProcess(args=[], returncode=0, stderr="")
     failure = subprocess.CompletedProcess(args=[], returncode=1, stderr="upload failed")
@@ -552,7 +581,7 @@ def test_failed_upload_does_not_write_stable_marker(publisher, s3_client, tmp_pa
     s3_client.put_object.assert_not_called()
 
 
-def test_failed_verification_does_not_write_stable_marker(publisher, s3_client, tmp_path):
+def test_failed_verification_reports_failure(publisher, s3_client, tmp_path):
     (tmp_path / "index.html.md").write_text("# Docs", encoding="utf-8")
     with (
         patch.object(
@@ -596,29 +625,27 @@ def test_dry_run_does_not_upload_or_verify(publisher, s3_client, tmp_path):
 )
 def test_verify_markdown_index(publisher, s3_client, tmp_path, status, content_type, body, error):
     (tmp_path / "index.html.md").write_bytes(b"# Docs")
-    headers = Message()
-    headers["Content-Type"] = content_type
-    response = addinfourl(io.BytesIO(body), headers, "https://example.test/index.html.md", code=status)
-    s3_client.generate_presigned_url.return_value = "https://example.test/index.html.md"
-    with patch.object(publish_docs_to_s3, "urlopen", autospec=True) as request:
-        request.return_value = response
-        if error:
-            with pytest.raises(RuntimeError, match=error):
-                publisher._verify_markdown_index(str(tmp_path), "s3://dummy-docs/docs/pkg/stable/")
-        else:
+    stream = MagicMock(spec=io.BytesIO, wraps=io.BytesIO(body))
+    s3_client.get_object.return_value = {
+        "ResponseMetadata": {"HTTPStatusCode": status},
+        "ContentType": content_type,
+        "Body": stream,
+    }
+    if error:
+        with pytest.raises(RuntimeError, match=error):
             publisher._verify_markdown_index(str(tmp_path), "s3://dummy-docs/docs/pkg/stable/")
-        request.assert_called_once_with("https://example.test/index.html.md", timeout=30)
-    s3_client.generate_presigned_url.assert_called_once_with(
-        "get_object", Params={"Bucket": "dummy-docs", "Key": "docs/pkg/stable/index.html.md"}, ExpiresIn=60
-    )
+    else:
+        publisher._verify_markdown_index(str(tmp_path), "s3://dummy-docs/docs/pkg/stable/")
+    s3_client.get_object.assert_called_once_with(Bucket="dummy-docs", Key="docs/pkg/stable/index.html.md")
+    stream.close.assert_called_once()
 
 
-@pytest.mark.parametrize("error", [HTTPError("https://example.test", 404, "Missing", Message(), None)])
-def test_verify_markdown_http_errors_propagate(publisher, s3_client, tmp_path, error):
+@pytest.mark.parametrize("code", ["NoSuchKey", "AccessDenied"])
+def test_verify_markdown_s3_errors_propagate(publisher, s3_client, tmp_path, code):
     (tmp_path / "index.html.md").write_text("# Docs", encoding="utf-8")
-    with patch.object(publish_docs_to_s3, "urlopen", autospec=True, side_effect=error):
-        with pytest.raises(URLError):
-            publisher._verify_markdown_index(str(tmp_path), "s3://dummy-docs/docs/pkg/stable/")
+    s3_client.get_object.side_effect = ClientError({"Error": {"Code": code}}, "GetObject")
+    with pytest.raises(ClientError):
+        publisher._verify_markdown_index(str(tmp_path), "s3://dummy-docs/docs/pkg/stable/")
 
 
 def test_archive_sync_verifies_nested_markdown_indexes(publisher, s3_client, tmp_path):

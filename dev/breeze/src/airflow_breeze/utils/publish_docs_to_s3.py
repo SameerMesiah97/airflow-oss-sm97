@@ -21,12 +21,11 @@ import os
 import pathlib
 import subprocess
 import sys
+from email.message import Message
 from functools import cache, cached_property
-from urllib.request import urlopen
 
 import boto3
-from botocore.exceptions import ClientError
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from airflow_breeze.global_constants import (
     PACKAGES_METADATA_EXCLUDE_NAMES,
@@ -153,63 +152,53 @@ class S3DocsPublish:
 
         return response["KeyCount"] > 0
 
+    @staticmethod
+    def _comparable_version(package: str, version: str) -> Version:
+        """Compare Java snapshots as development releases of their target version."""
+        if package == "java-sdk" and version.endswith("-SNAPSHOT"):
+            version = version.removesuffix("-SNAPSHOT") + ".dev0"
+        return Version(version)
+
     def _can_update_stable(self, package: str, version: str) -> bool:
-        """Refuse to replace newer stable docs or docs whose version is unknown."""
+        """Compare against the highest version directory already published to S3."""
+        incoming = self._comparable_version(package, version)
         destination = f"{self.destination_location.rstrip('/')}/{package}/"
-        bucket, prefix = self.get_bucket_key(destination)
-        try:
-            response = get_s3_client().get_object(Bucket=bucket, Key=prefix + "stable/version.txt")
-        except ClientError as error:
-            if error.response["Error"]["Code"] not in {"NoSuchKey", "404", "NotFound"}:
-                raise
-            if self.doc_exists(destination + "stable/"):
-                raise RuntimeError(
-                    f"Cannot determine the published stable version for {package}. "
-                    "Verify the deployed version and initialize stable/version.txt before publishing."
-                ) from error
-            return True
-        else:
-            body = response["Body"]
+        published_versions = []
+        for directory in self.list_s3_directories(destination):
+            name = directory.rstrip("/").rsplit("/", 1)[-1]
+            # Package roots also contain aliases and non-version directories.
             try:
-                published = body.read().decode("utf-8").strip()
-            finally:
-                body.close()
-
-        def comparable(value: str) -> Version:
-            if package == "java-sdk" and value.endswith("-SNAPSHOT"):
-                value = value.removesuffix("-SNAPSHOT") + ".dev0"
-            return Version(value)
-
-        if comparable(version) < comparable(published):
+                published_versions.append(self._comparable_version(package, name))
+            except InvalidVersion:
+                continue
+        if published_versions and incoming < (latest := max(published_versions)):
             console_print(
-                f"[info]Keeping stable docs for {package} at {published}; "
-                f"publishing {version} only to its versioned directory.\n"
+                f"[info]Keeping stable docs for {package}; highest published version is {latest}. "
+                f"Publishing {version} only to its versioned directory.\n"
             )
             return False
         return True
 
     def _verify_markdown_index(self, source: str, destination: str) -> None:
-        """Check the uploaded index through an authenticated S3 HTTP GET."""
+        """Check the uploaded Markdown index directly through the S3 API."""
         index = pathlib.Path(source) / "index.html.md"
         if not index.is_file():
             return
         bucket, prefix = self.get_bucket_key(destination.rstrip("/") + "/")
-        url = get_s3_client().generate_presigned_url(
-            "get_object",
-            Params={"Bucket": bucket, "Key": prefix + "index.html.md"},
-            ExpiresIn=60,
-        )
         # Check the origin directly: a CDN may still cache a previous 404 or old metadata.
-        with urlopen(url, timeout=30) as response:
-            if response.status != 200:
+        response = get_s3_client().get_object(Bucket=bucket, Key=prefix + "index.html.md")
+        body = response["Body"]
+        try:
+            if response["ResponseMetadata"]["HTTPStatusCode"] != 200:
                 raise RuntimeError(f"Markdown index did not return HTTP 200: {destination}")
-            if (
-                response.headers.get_content_type() != "text/markdown"
-                or response.headers.get_content_charset() != "utf-8"
-            ):
+            headers = Message()
+            headers["Content-Type"] = response.get("ContentType", "")
+            if headers.get_content_type() != "text/markdown" or headers.get_content_charset() != "utf-8":
                 raise RuntimeError(f"Incorrect Markdown content type at {destination}")
-            if response.read() != index.read_bytes():
+            if body.read() != index.read_bytes():
                 raise RuntimeError(f"Published Markdown index differs from {index}")
+        finally:
+            body.close()
 
     def sync_docs_to_s3(self, source: str, destination: str):
         if self.dry_run:
@@ -251,17 +240,6 @@ class S3DocsPublish:
                     if relative_parent != ".":
                         target += relative_parent + "/"
                     self._verify_markdown_index(str(index.parent), target)
-            if destination.endswith("/stable/"):
-                # Stable mappings use a versioned directory as their source. Write the
-                # marker only after the upload and its Markdown checks have succeeded.
-                version = source_path.name
-                bucket, prefix = self.get_bucket_key(destination)
-                get_s3_client().put_object(
-                    Bucket=bucket,
-                    Key=prefix + "version.txt",
-                    Body=(version + "\n").encode("utf-8"),
-                    ContentType="text/plain; charset=utf-8",
-                )
         except Exception as error:
             return (1, f"Post-publish verification failed for {destination}: {error}")
         return (0, "")
@@ -288,6 +266,9 @@ class S3DocsPublish:
                         f"[info]Skipping, stable version file not found for {doc} in {stable_file_path}\n"
                     )
                     continue
+
+                # Validate even on first publication or when stable updates are disabled.
+                self._comparable_version(doc, stable_version)
 
                 dest_doc_versioned_folder = f"{self.destination_location}/{doc}/{stable_version}/"
                 dest_doc_stable_folder = f"{self.destination_location}/{doc}/stable/"
